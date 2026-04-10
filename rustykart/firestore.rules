@@ -1,0 +1,131 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Fields: uid, name, email, phone, address, role, createdAt
+    //
+    // Collection: products
+    // Fields: id, sellerId, name, category, price, description, images, isSecondHand, condition, status, createdAt
+    //
+    // Collection: orders
+    // Fields: id, buyerId, sellerId, deliveryPartnerId, productId, status, totalPrice, pickupLocation, dropLocation, createdAt
+    //
+    // Collection: chats
+    // Fields: id, participants, productId, lastMessage, updatedAt
+    //   Sub-collection: messages
+    //   Fields: senderId, text, timestamp
+    //
+    // ===============================================================
+
+    // Helper Functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin' ||
+          (request.auth.token.email == "gouthamsiva753@gmail.com" && request.auth.token.email_verified == true));
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'phone', 'address', 'role', 'createdAt']) &&
+             data.uid is string && data.uid == request.auth.uid &&
+             data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
+             data.email is string && data.email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$") &&
+             data.phone is string && data.phone.size() >= 10 &&
+             data.role in ['buyer', 'seller', 'delivery'] &&
+             data.createdAt is string;
+    }
+
+    function getQuantity(data) {
+      return data.get('quantity', 0);
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['sellerId', 'name', 'category', 'price', 'description', 'isSecondHand', 'status', 'createdAt']) &&
+             data.sellerId is string &&
+             data.name is string && data.name.size() > 0 && data.name.size() < 200 &&
+             data.price is number && data.price >= 0 &&
+             data.category is string &&
+             data.isSecondHand is bool &&
+             data.status in ['available', 'sold_out', 'removed'] &&
+             (!('quantity' in data) || (data.quantity is number && data.quantity >= 0)) &&
+             (!('images' in data) || data.images is list) &&
+             (!('restockDeadline' in data) || data.restockDeadline == null || data.restockDeadline is string);
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['buyerId', 'sellerId', 'productId', 'status', 'totalPrice', 'pickupLocation', 'dropLocation', 'createdAt']) &&
+             data.buyerId is string &&
+             data.sellerId is string &&
+             data.productId is string &&
+             data.status in ['pending', 'accepted', 'picked_up', 'delivered', 'cancelled'] &&
+             data.totalPrice is number && data.totalPrice >= 0 &&
+             (!('deliveryPartnerId' in data) || data.deliveryPartnerId is string) &&
+             (!('rejectedBy' in data) || data.rejectedBy is list);
+    }
+
+    // Rules
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isAuthenticated() && isOwner(userId) && isValidUser(request.resource.data) && request.resource.data.role == resource.data.role;
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow create: if isAuthenticated() && isValidProduct(request.resource.data) && request.resource.data.sellerId == request.auth.uid;
+      allow update: if isAuthenticated() && (
+        (resource.data.sellerId == request.auth.uid && isValidProduct(request.resource.data)) || 
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['quantity', 'status', 'restockDeadline']) && 
+         request.resource.data.quantity is number &&
+         request.resource.data.quantity < getQuantity(resource.data)) ||
+        isAdmin()
+      );
+      allow delete: if isAuthenticated() && (resource.data.sellerId == request.auth.uid || isAdmin());
+    }
+
+    match /orders/{orderId} {
+      allow read: if isAuthenticated() && (
+        resource.data.status == 'pending' ||
+        resource.data.buyerId == request.auth.uid || 
+        resource.data.sellerId == request.auth.uid || 
+        resource.data.deliveryPartnerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isAuthenticated() && isValidOrder(request.resource.data) && request.resource.data.buyerId == request.auth.uid;
+      allow update: if isAuthenticated() && (
+        (resource.data.buyerId == request.auth.uid || 
+         resource.data.sellerId == request.auth.uid || 
+         resource.data.deliveryPartnerId == request.auth.uid ||
+         (resource.data.status == 'pending' && !('deliveryPartnerId' in resource.data) && request.resource.data.deliveryPartnerId == request.auth.uid) ||
+         (resource.data.status == 'pending' && request.resource.data.rejectedBy.hasAny([request.auth.uid])) ||
+         isAdmin()) && isValidOrder(request.resource.data)
+      );
+    }
+
+    match /chats/{chatId} {
+      allow read: if isAuthenticated() && (request.auth.uid in resource.data.participants || isAdmin());
+      allow create: if isAuthenticated() && request.auth.uid in request.resource.data.participants;
+      allow update: if isAuthenticated() && (request.auth.uid in resource.data.participants || isAdmin());
+
+      match /messages/{messageId} {
+        allow read: if isAuthenticated() && (request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants || isAdmin());
+        allow create: if isAuthenticated() && 
+                      request.resource.data.senderId == request.auth.uid &&
+                      request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+      }
+    }
+  }
+}
